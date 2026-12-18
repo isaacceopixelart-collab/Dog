@@ -1,0 +1,67 @@
+name: Build Android (APK + AAB)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: npm install
+      - name: Prepare web files (bundle Matter.js for offline use)
+        run: |
+          mkdir -p www
+          cp src/index.html www/index.html
+          cp node_modules/matter-js/build/matter.min.js www/matter.min.js
+          sed -i 's#https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js#matter.min.js#' www/index.html
+      - name: Create Android project
+        run: |
+          npx cap add android
+          npx cap sync android
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="com.google.android.gms.permission.AD_ID"/><application#' $M
+          sed -i 's#</application>#<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-2012256390988329~9020411091"/></application>#' $M
+          sed -i 's#<activity#<activity android:screenOrientation="portrait"#' $M
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
+      - name: Build signed release (APK + AAB)
+        if: env.KEYSTORE_BASE64 != ''
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          export KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          cat >> app/build.gradle <<'G'
+          android {
+            signingConfigs { release {
+              storeFile file(System.getenv("KEYSTORE_PATH"))
+              storePassword System.getenv("KEYSTORE_PASSWORD")
+              keyAlias System.getenv("KEY_ALIAS")
+              keyPassword System.getenv("KEY_PASSWORD")
+            } }
+            buildTypes { release { signingConfig signingConfigs.release } }
+          }
+          G
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease
+      - name: Build debug APK (no keystore secrets set)
+        if: env.KEYSTORE_BASE64 == ''
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bzz-off-android
+          path: |
+            android/app/build/outputs/apk/**/*.apk
+            android/app/build/outputs/bundle/release/*.aab
